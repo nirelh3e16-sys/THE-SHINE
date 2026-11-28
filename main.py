@@ -17,6 +17,9 @@ def main():
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("FreeDomStudio.TheShine")
         except (AttributeError, OSError):
             pass
+    from game import gamelog
+    gamelog.start()               # saves/log.txt — журнал игры
+    gamelog.install_excepthook()
     pygame.mixer.pre_init(44100, -16, 2, 512)
     pygame.init()
     from game.app_icon import apply_icon
@@ -25,6 +28,7 @@ def main():
         from game.game import Game
         Game().run()
     except (pygame.error, OSError, ValueError, KeyError) as exc:
+        gamelog.error(f"fatal error: {exc}", exc)
         from game.settings import SAVE_DIR
         log = SAVE_DIR / "crash.log"
         try:
@@ -34,7 +38,12 @@ def main():
             pass
         print(f"Ошибка: {exc}\nПодробности: {log}")
         sys.exit(1)
+    except Exception as exc:  # noqa: BLE001 — любая другая ошибка тоже должна попасть в журнал
+        gamelog.error(f"unhandled error: {exc}", exc)
+        raise
     finally:
+        gamelog.log("game exit")
+        gamelog.close()
         pygame.quit()
 
 

@@ -57,6 +57,15 @@ Rob (starting), the Lumberjack, Tom, the Big Shot, Glitch, the Angel, the Devil 
 
 **61 items** live in `data/items.json`. Each has a unique string `id` and a unique number (used by the console). Items can be passive or active (Q), combine into combos, and some drop only from mini-bosses.
 
+### Version 1.2.0 — balance update
+
+- **Chaser hive mind.** One random chaser per room becomes the *talisman*. Twice a second it learns where the player is and hands everyone the shortest path around obstacles. Chasers also try to **surround** the player and then close the ring.
+- **Turrets lead their shots.** Shooters sample which way you are walking just before firing and aim slightly ahead; if you stand still while they calculate, they shoot straight as before. Dashing enemies now pick their dash direction with the same logic.
+- **Characters.** Tom: 3 hearts and a built-in vest that absorbs **75%** of hits (instead of 50/50). Devil: 3 hearts (was 10) with the same vest. Angel now starts with the Book of Revelation, the Flaming Sword and angel wings.
+- **Fixes.** Dashing no longer resets or releases a charged Anchor. Blocks can no longer spawn near the outer edge of a room.
+- **Bosses.** Chaos and God now move, dodge shots, dash and leap onto the player, like Shine.
+- **Game log.** The game writes `saves/log.txt` (the previous one is kept as `log.old.txt`).
+
 ### Version 1.1.0 — thirty artifacts
 
 Ten Biblical, ten Old Slavic and ten Greek artifacts, in four rarities: **10 common, 10 uncommon, 7 rare, 3 divine**.

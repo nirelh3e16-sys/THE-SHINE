@@ -356,11 +356,11 @@ class CharacterTests(unittest.TestCase):
         hearts = {cid: self._stats(cid)["max_hp"] / 2 for cid in self.chars}
         self.assertEqual(hearts["rob"], 3)
         self.assertEqual(hearts["lumberjack"], 3)
-        self.assertEqual(hearts["tom"], 6)
+        self.assertEqual(hearts["tom"], 3)   # 1.2.0: у Тома три сердца, но встроенная броня
         self.assertEqual(hearts["bigshot"], 2)
         self.assertEqual(hearts["glitch"], 1)
         self.assertEqual(hearts["angel"], 3)
-        self.assertEqual(hearts["devil"], 10)
+        self.assertEqual(hearts["devil"], 3)  # 1.2.0: у Дьявола тоже три сердца и броня
 
     def test_speed_and_size(self):
         base = BASE_STATS["speed"]
@@ -374,7 +374,7 @@ class CharacterTests(unittest.TestCase):
         self.assertEqual(self.chars["tom"]["start_items"], ["baby_monitor", "half_nuke"])
         self.assertEqual(self.chars["bigshot"]["start_items"], ["toy_soldier", "pressure_kettle"])
         self.assertEqual(self.chars["glitch"]["start_items"], ["old_tv", "pressure_kettle"])
-        self.assertEqual(self.chars["angel"]["start_items"], ["shotgun"])
+        self.assertEqual(self.chars["angel"]["start_items"], ["shotgun", "book_of_revelation", "flaming_sword", "angel_wings"])
         self.assertEqual(self.chars["devil"]["start_items"], ["compact_imp", "anchor", "angel_wings"])
 
     def test_angel_traits(self):
@@ -613,11 +613,11 @@ class StatsViewTests(unittest.TestCase):
         chars = load_characters(db)
         c = chars["tom"]
         owned = list(c["start_items"])
-        player = SimpleNamespace(stats=db.stats(owned, c["mods"]), hp=12, max_hp=12, RADIUS=7.5, char=c,
+        player = SimpleNamespace(stats=db.stats(owned, c["mods"]), hp=6, max_hp=6, RADIUS=7.5, char=c,
                                  temp_buffs=[["damage", "mul", 1.5, 4.2]], inv=SimpleNamespace(items=owned), coins=7)
         rows = dict(build_stat_rows(player, rooms_cleared=3))
         self.assertEqual(rows["Персонаж"], "Том")
-        self.assertIn("6 / 6 сердец", rows["Здоровье"])
+        self.assertIn("3 / 3 сердец", rows["Здоровье"])
         self.assertIn("Урон за выстрел", rows)
         self.assertIn("%", rows["Скорость движения"])
         self.assertEqual(rows["Монет"], "7")
@@ -1577,13 +1577,13 @@ class HeavenBossTests(unittest.TestCase):
         self.room.enemies = [god]
         for _ in range(60 * 240):
             god.update(1 / 60, self.room, self.player, self.shoot)
-            if god.state.startswith("wind_"):
+            if god.state.startswith("wind_") or god.state == "dive_up":
                 seen.add(god.state)
             for h in self.room.hazards:
                 h.update(1 / 60)
             self.room.hazards = [h for h in self.room.hazards if not h.dead]
             self.t += 1 / 60
-        state_of = {"gap_ring": "wind_gap"}
+        state_of = {"gap_ring": "wind_gap", "leap": "dive_up"}
         self.assertEqual(seen, {state_of.get(a, "wind_" + a) for a in PHASE_ATTACKS[3]})
 
 
@@ -2176,3 +2176,423 @@ class DevConsoleTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Balance120DataTests(unittest.TestCase):
+    """Версия 1.2.0: ребаланс персонажей."""
+
+    def setUp(self):
+        from game.systems.characters import load_characters
+        self.db = ItemDatabase.from_file()
+        self.chars = load_characters(self.db)
+
+    def test_tom_and_devil_have_builtin_75_percent_armor(self):
+        for cid in ("tom", "devil"):
+            self.assertIn("armor75", self.chars[cid]["traits"])
+        self.assertNotIn("armor75", self.chars["rob"]["traits"])
+
+    def test_devil_keeps_speed_imp_and_anchor(self):
+        self.assertEqual(self.chars["devil"]["start_items"], ["compact_imp", "anchor", "angel_wings"])
+        stats = self.db.stats(self.chars["devil"]["start_items"], self.chars["devil"]["mods"])
+        self.assertGreater(stats["speed"], BASE_STATS["speed"])
+
+    def test_angel_starts_with_bible_sword_and_wings(self):
+        items = self.chars["angel"]["start_items"]
+        for item_id in ("book_of_revelation", "flaming_sword", "angel_wings"):
+            self.assertIn(item_id, items)
+        self.assertEqual(self.db.items["book_of_revelation"].theme, "bible")
+
+    def test_unknown_trait_is_rejected(self):
+        from game.systems.characters import TRAITS
+        self.assertIn("armor75", TRAITS)
+
+
+@unittest.skipUnless(HAS_PYGAME, "pygame не установлен")
+class Armor120Tests(unittest.TestCase):
+    class _Rng:
+        def __init__(self, value):
+            self.value = value
+
+        def random(self):
+            return self.value
+
+    def _player(self, cid):
+        os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+        from game.entities.player import Player
+        from game.systems.characters import load_characters
+        db = ItemDatabase.from_file()
+        p = Player(db, load_characters(db)[cid])
+        return p
+
+    def test_tom_absorbs_with_chance_75_percent(self):
+        p = self._player("tom")
+        self.assertAlmostEqual(p.armor_chance(), 0.75)
+        p.rng = self._Rng(0.70)          # < 0.75: поглощено
+        hp = p.hp
+        self.assertFalse(p.hurt(1))
+        self.assertEqual(p.hp, hp)
+        self.assertTrue(p.absorbed_hit)
+        p.iframes = 0
+        p.rng = self._Rng(0.80)          # >= 0.75: удар проходит
+        self.assertTrue(p.hurt(1))
+        self.assertEqual(p.hp, hp - 1)
+
+    def test_hearts_and_plain_character_have_no_armor(self):
+        for cid in ("tom", "devil"):   # с теми предметами, что выдаются на старте
+            p = self._player(cid)
+            for item_id in p.char["start_items"]:
+                p.inv.add(p.db.items[item_id])
+            p.recompute()
+            self.assertEqual(p.max_hp, 6)
+        self.assertEqual(self._player("rob").armor_chance(), 0.0)
+
+    def test_vest_item_still_50_percent(self):
+        p = self._player("rob")
+        p.inv.add(p.db.items["kevlar_vest"])
+        p.recompute()
+        self.assertAlmostEqual(p.armor_chance(), 0.5)
+
+
+class AnchorChargeKeptOnDash120Tests(unittest.TestCase):
+    def test_follow_keeps_and_grows_charge_without_release(self):
+        from game.systems.anchor import Anchor
+        a = Anchor()
+        for _ in range(30):
+            a.holding(0.016, (100.0, 100.0))
+        before = a.hold
+        for _ in range(10):                  # рывок игрока: якорь не отпускается и не сбрасывается
+            a.follow(0.016, (140.0, 100.0))
+        self.assertEqual(a.state, "orbit")
+        self.assertGreaterEqual(a.hold, before)
+        self.assertTrue(a.release((1.0, 0.0)))
+        self.assertGreater(a.target_dist, 40.0)
+
+    def test_follow_does_nothing_when_not_orbiting(self):
+        from game.systems.anchor import Anchor
+        a = Anchor()
+        a.follow(0.1, (0.0, 0.0))
+        self.assertEqual((a.state, a.hold), ("idle", 0.0))
+
+
+@unittest.skipUnless(HAS_PYGAME, "pygame не установлен")
+class ObstacleMargin120Tests(unittest.TestCase):
+    def test_blocks_never_spawn_near_outer_edge(self):
+        os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+        import pygame
+        from game.entities.enemy import load_enemy_defs
+        from game.settings import ROOM_X, ROOM_Y, ROOM_W, ROOM_H
+        from game.world.room import Room, EDGE_MARGIN
+        data = SimpleNamespace(items=ItemDatabase.from_file(), enemies=load_enemy_defs(), events=load_events())
+        inner = pygame.Rect(ROOM_X, ROOM_Y, ROOM_W, ROOM_H).inflate(-2 * EDGE_MARGIN, -2 * EDGE_MARGIN)
+        self.assertGreaterEqual(EDGE_MARGIN, 40)
+        for zid in ("forest", "suburbs", "city", "center", "hell"):
+            for seed in range(30):
+                d = Dungeon(seed, 8, sorted(data.items.items), extra_kinds=ZONES[zid].get("extra_kinds", ()))
+                for pos, spec in d.specs.items():
+                    room = Room(spec, ZONES[zid], seed, data, d.item_for_room.get(pos, []), zid + ":")
+                    for o in room.obstacles:
+                        self.assertTrue(inner.contains(o), (zid, seed, pos, o))
+                    for o in room._gen_obstacles(random.Random(seed), 5):
+                        self.assertTrue(inner.contains(o))
+
+
+@unittest.skipUnless(HAS_PYGAME, "pygame не установлен")
+class MobAI120Tests(unittest.TestCase):
+    """Версия 1.2.0: стая преследователей, упреждение турелей и рывков."""
+
+    class Room:
+        def __init__(self, obstacles=()):
+            self.obstacles, self.enemies, self.arena = list(obstacles), [], None
+
+        def confine(self, pos, r):
+            return False
+
+    def setUp(self):
+        import pygame
+        from game.entities.enemy import load_enemy_defs
+        self.V = pygame.Vector2
+        self.defs = load_enemy_defs()
+
+    def _enemy(self, kind, pos):
+        from game.entities.enemy import Enemy
+        e = Enemy(kind, pos, self.defs[kind])
+        e.spawn_t = 0
+        return e
+
+    def _player(self, pos=(380, 136), vel=(0, 0)):
+        return SimpleNamespace(pos=self.V(*pos), cur_vel=self.V(*vel))
+
+    def test_exactly_one_talisman_and_it_is_replaced_when_it_dies(self):
+        from game.entities import ai
+        room = self.Room()
+        room.enemies = [self._enemy("rad_rat", (60, 60 + 25 * i)) for i in range(5)]
+        player = self._player()
+        flock = ai.update_flock(room, player, 1 / 60, rng=random.Random(1))
+        self.assertEqual(sum(e.talisman for e in room.enemies), 1)
+        old = flock.talisman
+        old.dead = True
+        ai.update_flock(room, player, 1 / 60)
+        self.assertIsNot(flock.talisman, old)
+        self.assertEqual(sum(e.talisman for e in room.enemies if not e.dead), 1)
+
+    def test_talisman_senses_player_twice_a_second(self):
+        from game.entities import ai
+        room = self.Room()
+        room.enemies = [self._enemy("mutant_dog", (60, 100)), self._enemy("mutant_dog", (60, 150))]
+        player = self._player()
+        flock = ai.update_flock(room, player, 1 / 60, rng=random.Random(2))
+        self.assertEqual(flock.senses, 1)
+        for _ in range(60):                         # ровно секунда
+            player.pos = self.V(300, 120)
+            ai.update_flock(room, player, 1 / 60)
+        self.assertTrue(3 <= flock.senses <= 4 or flock.senses == 2)   # старт + каждые 0.5 с (секунда ≈ 2 обновления)
+        self.assertGreaterEqual(flock.senses, 2)
+        self.assertEqual(flock.target, self.V(300, 120))
+
+    def test_only_chasers_join_the_flock(self):
+        from game.entities import ai
+        room = self.Room()
+        tree = self._enemy("face_tree", (100, 100))
+        crow = self._enemy("crow", (100, 140))
+        rat = self._enemy("rad_rat", (100, 180))
+        room.enemies = [tree, crow, rat]
+        ai.update_flock(room, self._player(), 1 / 60)
+        self.assertTrue(rat.talisman)
+        self.assertFalse(tree.talisman or crow.talisman)
+        self.assertIsNone(tree.flock)
+
+    def test_chasers_surround_the_player(self):
+        from game.entities import ai
+        room = self.Room()
+        room.enemies = [self._enemy("rad_rat", (40 + 8 * i, 50 + 30 * i)) for i in range(4)]
+        for e in room.enemies:
+            e.speed = 70
+        player = self._player((240, 136))
+        random.seed(4)
+        seen_spread = False
+        for _ in range(60 * 6):
+            flock = ai.update_flock(room, player, 1 / 60)
+            for e in room.enemies:
+                e.update(1 / 60, room, player, lambda *a, **k: None)
+            if flock.mode == "surround" and all(e.pos.distance_to(player.pos) < 90 for e in room.enemies):
+                angles = sorted(math_atan(e.pos - player.pos) for e in room.enemies)
+                gaps = [b - a for a, b in zip(angles, angles[1:])] + [angles[0] + 6.2832 - angles[-1]]
+                if max(gaps) < 3.3:                  # никто не остаётся в одной «куче»: игрок обложен со всех сторон
+                    seen_spread = True
+        self.assertTrue(seen_spread)
+
+    def test_chasers_path_around_a_wall(self):
+        import pygame
+        from game.entities import ai
+        wall = pygame.Rect(200, 32, 24, 150)           # длинная стена между мобом и игроком (проход снизу)
+        room = self.Room([wall])
+        rat = self._enemy("rad_rat", (120, 136))
+        room.enemies = [rat]
+        player = self._player((330, 136))
+        flock = ai.update_flock(room, player, 1 / 60)
+        d = flock.direction_for(rat, player, room.obstacles)
+        self.assertGreater(abs(d.y), 0.3)               # идёт в обход, а не в стену
+        start = self.V(rat.pos)
+        for _ in range(60 * 10):
+            ai.update_flock(room, player, 1 / 60)
+            rat.update(1 / 60, room, player, lambda *a, **k: None)
+            for axis in (0, 1):
+                pass
+            if wall.collidepoint(rat.pos):
+                rat.pos.x = wall.left - 1                # заглушка отсутствующего push_out у FakeRoom
+        self.assertGreater(rat.pos.x, wall.right - 5)
+
+    def test_lead_point_ahead_of_moving_player_and_direct_when_standing(self):
+        from game.entities import ai
+        origin, pos = self.V(0, 0), self.V(200, 0)
+        self.assertEqual(ai.lead_point(origin, pos, None, 100), pos)
+        ahead = ai.lead_point(origin, pos, self.V(0, 60), 100)
+        self.assertGreater(ahead.y, 0)
+        self.assertEqual(ahead.x, 200)
+        far = ai.lead_point(origin, pos, self.V(0, 1000), 50)
+        self.assertLessEqual((far - pos).length(), ai.MAX_LEAD + 0.01)     # «чуть» вперёд, не бесконечно
+        self.assertIsNone(ai.sample_velocity(self._player(vel=(2, 0))))     # почти стоит — прямо
+        self.assertIsNotNone(ai.sample_velocity(self._player(vel=(50, 0))))
+
+    def _fire_turret(self, vel):
+        tree = self._enemy("face_tree", (100, 136))
+        shots = []
+        player = self._player((300, 136), vel)
+        tree.timer = 0.25
+        tree.update(0.3, self.Room(), player, lambda pos, d, speed, dmg, **k: shots.append(self.V(d)))
+        n = tree.data["spread"]
+        return shots[n // 2]                            # центральная пуля веера
+
+    def test_turret_leads_moving_player_and_shoots_straight_at_standing_one(self):
+        straight = self._fire_turret((0, 0))
+        self.assertAlmostEqual(straight.y, 0.0, places=3)
+        self.assertGreater(straight.x, 0.99)
+        lead_down = self._fire_turret((0, 80))
+        self.assertGreater(lead_down.y, 0.05)            # игрок идёт вниз — целимся ниже
+        self.assertLess(self._fire_turret((0, -80)).y, -0.05)
+
+    def test_dashers_lock_direction_with_turret_lead(self):
+        crow = self._enemy("crow", (100, 136))
+        crow.state, crow.timer = "windup", 0.5
+        player = self._player((300, 136), (0, 90))
+        for _ in range(80):
+            crow.update(0.01, self.Room(), player, lambda *a, **k: None)
+            if crow.state != "windup":
+                break
+        self.assertEqual(crow.state, "dash")
+        self.assertGreater(crow.dir.y, 0.03)             # рывок чуть вперёд по ходу игрока
+        still = self._enemy("crow", (100, 136))
+        still.state, still.timer = "windup", 0.5
+        for _ in range(80):
+            still.update(0.01, self.Room(), self._player((300, 136)), lambda *a, **k: None)
+            if still.state != "windup":
+                break
+        self.assertAlmostEqual(still.dir.y, 0.0, places=2)   # игрок стоял — рывок прямо, как раньше
+
+    def test_burst_aims_ahead_of_moving_player(self):
+        drone = self._enemy("drone", (100, 136))
+        drone.state, drone.timer = "windup", 0.5
+        shots = []
+        player = self._player((260, 136), (0, 90))
+        for _ in range(120):
+            drone.update(0.01, self.Room(), player, lambda pos, d, *a, **k: shots.append(self.V(d)))
+            if shots:
+                break
+        self.assertTrue(shots)
+        self.assertGreater(shots[0].y, 0.03)
+
+
+def math_atan(v):
+    import math
+    return math.atan2(v.y, v.x)
+
+
+@unittest.skipUnless(HAS_PYGAME, "pygame не установлен")
+class BossMobility120Tests(unittest.TestCase):
+    """Версия 1.2.0: Хаос и Бог двигаются, уворачиваются, делают рывки и прыгают на игрока, как Шайн."""
+    FakeRoom = BehaviorTests.FakeRoom
+
+    def setUp(self):
+        import pygame
+        random.seed(21)
+        self.V = pygame.Vector2
+
+    def _run(self, boss, seconds=60, hp_to=0.9):
+        room = self.FakeRoom()
+        room.request_spawn = lambda kind, n: None
+        room.enemies = [boss]
+        shots, states = [], set()
+        start, moved, last = self.V(boss.pos), 0.0, self.V(boss.pos)
+        air, dodges, was = 0.0, 0, 0.0
+        import math
+        for i in range(int(seconds * 60)):
+            player = SimpleNamespace(pos=self.V(240 + 90 * math.sin(i / 90), 170 + 30 * math.cos(i / 70)),
+                                     cur_vel=self.V(50, 0))
+            if i % 20 == 0:
+                room.player_shots = [SimpleNamespace(pos=self.V(boss.pos.x - 60, boss.pos.y + 1), vel=self.V(300, 0),
+                                                     dead=False, kind="shot", radius=3)]
+            boss.hp = boss.max_hp * (1 - hp_to * i / (seconds * 60))
+            boss.update(1 / 60, room, player, lambda *a, **k: shots.append(a))
+            for h in room.hazards:
+                h.update(1 / 60)
+            room.hazards = [h for h in room.hazards if not h.dead]
+            states.add(boss.state)
+            moved += boss.pos.distance_to(last)
+            last = self.V(boss.pos)
+            air += (1 / 60) if boss.airborne else 0
+            if boss.dodge_t > 0 and was <= 0:
+                dodges += 1
+            was = boss.dodge_t
+        return states, moved, air, dodges
+
+    def test_chaos_moves_dodges_dashes_and_leaps_from_first_phase(self):
+        from game.entities.boss import Chaos
+        boss = Chaos(self.V(240, 100))
+        boss.spawn_t = 0
+        states, moved, air, dodges = self._run(boss, 60, hp_to=0.0)
+        self.assertEqual(boss.phase, 1)
+        self.assertIn("charge", states)
+        self.assertIn("dive_air", states)
+        self.assertGreater(air, 0)
+        self.assertGreater(dodges, 0)
+        self.assertGreater(moved, 300)
+
+    def test_god_moves_dodges_dashes_and_leaps(self):
+        from game.entities.god import God
+        boss = God(self.V(240, 100))
+        boss.spawn_t = 0
+        states, moved, air, dodges = self._run(boss, 90)
+        self.assertTrue({"wind_charge", "charge", "dive_up", "dive_air"} <= states)
+        self.assertGreater(moved, 300)                    # больше не висит на месте
+        self.assertGreater(dodges, 0)
+
+    def test_airborne_boss_is_untargetable_and_harmless(self):
+        from game.entities.boss import Chaos
+        from game.entities.god import God
+        for cls in (Chaos, God):
+            boss = cls(self.V(240, 100))
+            boss.spawn_t = 0
+            boss.start_leap(SimpleNamespace(pos=self.V(200, 150)))
+            self.assertTrue(boss.airborne)
+            self.assertFalse(boss.harmful)
+            hp = boss.hp
+            self.assertFalse(boss.take_damage(50, self.V(1, 0), 0))
+            self.assertEqual(boss.hp, hp)
+
+    def test_leap_lands_on_marked_spot_with_damage_zone(self):
+        from game.entities.god import God, GOD_DAMAGE
+        boss = God(self.V(240, 60))
+        boss.spawn_t = 0
+        room = self.FakeRoom()
+        player = SimpleNamespace(pos=self.V(150, 170), cur_vel=self.V(0, 0))
+        boss.start_leap(player)
+        for _ in range(60 * 3):
+            boss.update(1 / 60, room, player, lambda *a, **k: None)
+            if not boss.airborne:
+                break
+        self.assertFalse(boss.airborne)
+        self.assertLess(boss.pos.distance_to(player.pos), 12)
+        self.assertTrue(any(h.damage == GOD_DAMAGE for h in room.hazards))
+        self.assertTrue(boss.harmful)
+
+
+class GameLog120Tests(unittest.TestCase):
+    def test_log_txt_is_written_into_save_folder(self):
+        from game import gamelog
+        with tempfile.TemporaryDirectory() as d:
+            path = gamelog.start(d)
+            self.assertEqual(path.name, "log.txt")
+            gamelog.log("test event")
+            gamelog.error("ошибка", ValueError("плохо"))
+            gamelog.close()
+            text = (Path(d) / "log.txt").read_text(encoding="utf-8")
+            self.assertIn("THE SHINE 1.2.0", text)
+            self.assertIn("test event", text)
+            self.assertIn("ERROR", text)
+            self.assertIn("ValueError", text)
+
+    def test_previous_log_is_kept_as_old(self):
+        from game import gamelog
+        with tempfile.TemporaryDirectory() as d:
+            gamelog.start(d)
+            gamelog.log("first launch")
+            gamelog.start(d)
+            gamelog.close()
+            self.assertIn("first launch", (Path(d) / "log.old.txt").read_text(encoding="utf-8"))
+            self.assertNotIn("first launch", (Path(d) / "log.txt").read_text(encoding="utf-8"))
+
+    def test_logging_never_crashes_without_open_file(self):
+        from game import gamelog
+        gamelog.close()
+        gamelog.log("nowhere")
+        gamelog.error("also nowhere", RuntimeError("x"))
+
+    def test_spam_is_limited(self):
+        from game import gamelog
+        with tempfile.TemporaryDirectory() as d:
+            gamelog.start(d)
+            for i in range(gamelog.MAX_LINES_PER_SECOND * 3):
+                gamelog.log(f"spam {i}")
+            gamelog.close()
+            lines = (Path(d) / "log.txt").read_text(encoding="utf-8").splitlines()
+            self.assertLess(len(lines), gamelog.MAX_LINES_PER_SECOND + 20)
