@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pygame
 
+from . import gamelog
 from .entities.enemy import load_enemy_defs
 from .play_state import PlayState
 from .renderer import Display, Effects, make_vignette
@@ -51,6 +52,9 @@ class Game:
         self.show_fps = bool(settings.get("show_fps", False))
         self.audio.music.play("menu")
         self.state = MenuState(self)
+        self._logged_state = None
+        gamelog.log(f"game started: language={settings.get('language')}, characters={len(self.characters)}, "
+                    f"unlocked={len(self.unlocked_chars())}")
 
     # --- переходы между состояниями ---
     def go_menu(self):
@@ -99,6 +103,7 @@ class Game:
         if char_id not in self.unlocked_chars():
             return
         self.selected_char = char_id
+        gamelog.log(f"new game: character {char_id}")
         self.save.data["current_run"] = None
         self.effects.flash_t = 0
         if self.save.data["runs"] == 0:
@@ -191,6 +196,9 @@ class Game:
                     if event.type in (pygame.MOUSEBUTTONDOWN, pygame.MOUSEBUTTONUP, pygame.MOUSEMOTION):
                         event.pos_game = self.display.to_game(event.pos)
                     self.state.handle_event(event)
+            if type(self.state) is not self._logged_state:   # смена экрана — в журнал
+                self._logged_state = type(self.state)
+                gamelog.log(f"screen: {self._logged_state.__name__}")
             self.steam.update()
             self.state.update(dt)
             self.state.draw(self.display.surface)

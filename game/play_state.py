@@ -4,7 +4,9 @@ import random
 
 import pygame
 
+from . import gamelog
 from .collision import circles_overlap, circle_rect_overlap
+from .entities import ai
 from .entities.player import Player
 from .entities.miniboss import MINIBOSSES
 from .entities.projectile import Projectile
@@ -108,6 +110,8 @@ class PlayState:
             self._start_fight()
         else:
             self._enter_room()
+        gamelog.log(f"run {'resumed' if snapshot else 'started'}: char={self.char['id']}, seed={self.seed}, "
+                    f"zone={self.zone['id']}, hp={self.player.hp}/{self.player.max_hp}")
         if not snapshot:
             self.notes.push("ЛЕС. Двигайся: WASD, стреляй: мышь, уклонение: Space", "gold", 5)
 
@@ -211,6 +215,7 @@ class PlayState:
         if not self.player.inv.add(item):
             return
         self.player.recompute()
+        gamelog.log(f"item: {item_id} ({item.name}){' [start]' if silent else ''}")
         seen = self.game.save.data["seen_items"]
         if item_id not in seen:
             seen.append(item_id)
@@ -338,6 +343,8 @@ class PlayState:
         ppos = (p.pos.x, p.pos.y)
         if mouse_down and not a.flying and a.cooldown <= 0 and p.dodge_t <= 0:
             a.holding(dt, ppos)
+        elif a.state == "orbit" and p.dodge_t > 0:
+            a.follow(dt, ppos)   # 1.2.0: рывок не сбрасывает и не отпускает заряженный якорь
         elif a.state == "orbit":
             a.release((p.aim.x, p.aim.y))   # отпустил — якорь летит к курсору
         a.step(dt, ppos)
@@ -535,6 +542,8 @@ class PlayState:
 
     def finish_run(self, won):
         data = self.game.save.data
+        gamelog.log(f"run finished: {'victory' if won else 'defeat'}, rooms {self.rooms_cleared}, "
+                    f"debug-mode={self.cheated}")
         if self.cheated:  # тест-режим: ничего не засчитываем
             data["current_run"] = None
             self.game.save.write()
@@ -710,6 +719,7 @@ class PlayState:
         """Переход в следующую зону (или в указанную: Ад — из разлома, Небеса — из небесного портала)."""
         self.eshots.clear()
         self.pshots.clear()
+        gamelog.log(f"advance to zone {zone_id or ZONE_ORDER[self.zone_index + 1]}")
         self._setup_zone(ZONE_ORDER.index(zone_id) if zone_id else self.zone_index + 1)
         self.player.heal(2)
         self.room = self.get_room(self.dungeon.pos)
@@ -857,6 +867,7 @@ class PlayState:
     def _enter_room(self):
         """Вход в комнату. Босс Ада появляется не сразу: сначала игрок должен дойти до центра."""
         room = self.room
+        gamelog.log(f"enter room {room.spec.pos} kind={room.kind} zone={self.zone['id']} hp={self.player.hp}/{self.player.max_hp}")
         self.art.on_room_enter()
         if room.kind == "boss" and not room.cleared and self.zone.get("boss_cutscene") and room.arena is None:
             room.visited = True
@@ -1243,6 +1254,7 @@ class PlayState:
         if self.dying > 0:
             self.dying -= dt
             if self.dying <= 0:
+                gamelog.log(f"player died: zone={self.zone['id']}, rooms cleared {self.rooms_cleared}")
                 self.finish_run(False)
                 self.game.go_death(self)
             return
@@ -1315,6 +1327,9 @@ class PlayState:
         room.player_shots = self.pshots
         drift = room.drift()
         dormant = room.dormant
+        if not dormant and edt > 0:   # 1.2.0: коллективный разум преследователей (талисман, путь, окружение)
+            ai.update_flock(room, self.art.target_for(self.room.enemies[0], p) if room.enemies else p, edt,
+                            on_event=lambda text: gamelog.log("AI: " + text))
         for e in room.enemies:
             if dormant:   # Небеса: стражи стоят смирно, пока кого-нибудь не тронут
                 e.idle(edt)
@@ -1439,6 +1454,7 @@ class PlayState:
             boss.comment(key, self.room)
 
     def _on_player_hurt(self):
+        gamelog.log(f"player hurt: hp={self.player.hp}/{self.player.max_hp}, room={self.room.spec.pos}")
         self._boss_comment("hurt")
         self.art.on_hurt()
         self._imp_on_hurt()
@@ -1533,6 +1549,8 @@ class PlayState:
     def _enemy_died(self, e):
         if not self.cheated:   # записи бестиария открываются победой (тест-забег прогресса не даёт)
             self.game.record_defeat(("boss:" + e.kind) if getattr(e, "is_boss", False) else e.kind)
+        if getattr(e, "is_boss", False) or getattr(e, "is_miniboss", False):
+            gamelog.log(f"killed {'boss' if getattr(e, 'is_boss', False) else 'mini-boss'}: {e.kind}")
         self.player.inv.register_kill()
         self.art.on_kill(e)
         self.art.kill_loot(e)
@@ -1696,6 +1714,7 @@ class PlayState:
         if room.locked and not room.enemies and not room.spawn_requests:
             room.locked, room.cleared = False, True
             self.rooms_cleared += 1
+            gamelog.log(f"room {room.spec.pos} cleared (total {self.rooms_cleared})")
             self.sfx("door")
             self.eshots.clear()
             from .world.room import Pickup

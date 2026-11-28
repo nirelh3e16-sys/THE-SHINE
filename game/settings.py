@@ -16,6 +16,7 @@ CONFIG_PATH = APP_ROOT / "config.json" if (APP_ROOT / "config.json").is_file() e
 MUSIC_DIRS = (APP_ROOT / "mus", RES_ROOT / "mus")  # внешняя папка mus рядом с игрой важнее упакованной
 ICON_PATHS = (APP_ROOT / "icon.ico", RES_ROOT / "icon.ico", RES_ROOT / "assets" / "icon.ico")
 PUBLISHER = "FreeDom Studio"
+VERSION = "1.2.0"   # Balance update
 
 GAME_W, GAME_H = 480, 270
 FPS = 60
