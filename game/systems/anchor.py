@@ -46,6 +46,14 @@ class Anchor:
         self.angle += ORBIT_SPEED * dt
         self.pos = (player[0] + math.cos(self.angle) * ORBIT_RADIUS, player[1] + math.sin(self.angle) * ORBIT_RADIUS)
 
+    def follow(self, dt, player):
+        """Рывок игрока: якорь продолжает вращаться вокруг него, заряд (hold) сохраняется и продолжает копиться."""
+        if self.state != "orbit":
+            return
+        self.hold += dt
+        self.angle += ORBIT_SPEED * dt
+        self.pos = (player[0] + math.cos(self.angle) * ORBIT_RADIUS, player[1] + math.sin(self.angle) * ORBIT_RADIUS)
+
     def release(self, aim_dir):
         """Атака отпущена: якорь летит в сторону aim_dir на дальность, зависящую от удержания."""
         if self.state != "orbit":

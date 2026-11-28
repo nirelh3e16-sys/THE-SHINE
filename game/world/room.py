@@ -15,6 +15,7 @@ from . import tiles
 INTERIOR = pygame.Rect(ROOM_X, ROOM_Y, ROOM_W, ROOM_H)
 CENTER = pygame.Vector2(INTERIOR.centerx, INTERIOR.centery)
 DOORWAY_DEPTH = 16
+EDGE_MARGIN = 48   # 1.2.0: блоки не спавнятся ближе к наружному краю комнаты (стенам и проёмам)
 
 
 _GLOW = None
@@ -163,9 +164,11 @@ class Room:
         while len(result) < want and tries < 120:
             tries += 1
             w, h = rng.choice(((16, 16), (32, 16), (16, 32), (32, 32)))
-            x = ROOM_X + 24 + rng.randrange(0, (ROOM_W - 48 - w) // 16) * 16
-            y = ROOM_Y + 24 + rng.randrange(0, (ROOM_H - 48 - h) // 16) * 16
+            x = ROOM_X + EDGE_MARGIN + rng.randrange(0, (ROOM_W - 2 * EDGE_MARGIN - w) // 16 + 1) * 16
+            y = ROOM_Y + EDGE_MARGIN + rng.randrange(0, (ROOM_H - 2 * EDGE_MARGIN - h) // 16 + 1) * 16
             rect = pygame.Rect(x, y, w, h)
+            if not INTERIOR.inflate(-2 * EDGE_MARGIN, -2 * EDGE_MARGIN).contains(rect):
+                continue
             if any(rect.colliderect(l) for l in lanes):
                 continue
             if any(rect.inflate(36, 36).colliderect(o) for o in result):

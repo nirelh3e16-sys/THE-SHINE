@@ -5,6 +5,7 @@ import random
 import pygame
 
 from .enemy import Enemy
+from .mobility import Evasive, CHARGE_LOCK
 from ..settings import ROOM_X, ROOM_Y, ROOM_W, ROOM_H
 from .hazard import Hazard, Laser
 
@@ -503,10 +504,12 @@ CHAOS_LAWS = {  # название над боссом, перезарядка �
     "edit": ("Правка свойств предметов", 12.0, 16.0),
     "geometry": ("Геометрия комнаты изменится", 10.0, 14.0),
     "spiral": ("Спираль", 6.0, 10.0),
+    "charge": ("Рывок", 4.0, 7.0),   # 1.2.0: подвижность как у Шайна
+    "leap": ("Прыжок", 7.0, 11.0),
 }
 
 
-class Chaos(Enemy):
+class Chaos(Evasive, Enemy):
     """Хаос. Фаза 1: осколки, глаза, обломки. Фаза 2: правки свойств предметов и геометрии комнаты.
     Фаза 3: сбои интерфейса, звука и картинки + спиральный обстрел. Всё предупреждается заранее."""
 
@@ -524,6 +527,7 @@ class Chaos(Enemy):
         self.ui_glitch = False
         self.cooldowns = {k: 0.0 for k in CHAOS_LAWS}
         self.pupil = pygame.Vector2()
+        self.init_mobility(70.0)   # 1.2.0: двигается, уворачивается, делает рывки и прыгает на игрока
 
     def _phase_for_hp(self):
         ratio = self.hp / self.max_hp
@@ -538,9 +542,11 @@ class Chaos(Enemy):
             self.spawn_t -= dt
             return
         self._common(dt, room)
+        self.mobility_tick(dt)
         new_phase = self._phase_for_hp()
         if new_phase > self.phase:
             self.phase = new_phase
+            self.cancel_leap()
             self.state, self.timer, self.law = "roar", 1.5, None
             room.shake_request = (4, 0.5)
             if new_phase == 2:
@@ -560,9 +566,15 @@ class Chaos(Enemy):
             if self.timer <= 0:
                 self.state, self.timer = "idle", 0.8
         elif st == "idle":
-            self.pos += d * (30, 36, 42)[self.phase - 1] * dt
-            if self.timer <= 0:
+            self.wander(dt, d, to_player.length(), near=150, far=250, speed=(62, 72, 82)[self.phase - 1])
+            self.try_dodge(room)
+            if self.corner_tick(dt):   # загнали в угол — прыжок на игрока
+                self.start_leap(player)
+            elif self.timer <= 0:
                 self._choose(room, player)
+        elif st in ("dive_up", "dive_air"):
+            if self.leap_step(dt, player):
+                self._land(room, shoot)
         elif st == "sign":
             if self.timer <= 0:
                 self._apply(room, player)
@@ -580,8 +592,8 @@ class Chaos(Enemy):
             if self.timer <= 0:
                 self.state, self.timer = "idle", 1.2
         elif st == "wind_charge":
-            if self.timer > 0.35:
-                self.aim = d.copy()
+            if self.timer > CHARGE_LOCK:
+                self.aim = self.charge_aim(player, d)   # чуть вперёд по ходу игрока, как у турелей
             if self.timer <= 0:
                 self.state, self.timer, self.contact = "charge", 0.6, 2
         elif st == "charge":
@@ -605,7 +617,22 @@ class Chaos(Enemy):
                     shoot(self.pos, pygame.Vector2(math.cos(a), math.sin(a)), 80, 1, radius=3, color=(255, 90, 220))
             if self.timer <= 0:
                 self.state, self.timer = "recover", 1.0
-        room.confine(self.pos, self.radius)
+        if not self.airborne:
+            self.cornered = room.confine(self.pos, self.radius)
+
+    def _land(self, room, shoot):
+        """Приземление точно на метку: зона урона, со 2-й фазы ещё и кольцо осколков."""
+        self.touch_down()
+        room.hazards.append(Hazard((self.pos.x - 42, self.pos.y - 42, 84, 84), 2, 0.0, 0.25, kind="drop"))
+        room.shake_request = (5, 0.3)
+        if self.phase >= 2:
+            n = 12
+            off = random.uniform(0, math.tau)
+            for i in range(n):
+                a = off + i * math.tau / n
+                shoot(self.pos, pygame.Vector2(math.cos(a), math.sin(a)), 95, 1, radius=3,
+                      color=random.choice(((255, 90, 220), (80, 255, 210), (255, 235, 90))))
+        self.state, self.timer = "recover", 0.9
 
     def _choose(self, room, player):
         calm = not room.hazards and room.reshuffle_t is None
@@ -614,8 +641,11 @@ class Chaos(Enemy):
             options.append("summon")
         if self.cooldowns["slam"] <= 0 and calm:
             options.append("slam")
-        if self.phase >= 2:
+        if self.cooldowns["charge"] <= 0:   # рывок доступен с первой фазы
             options.append("charge")
+        if self.cooldowns["leap"] <= 0:
+            options.append("leap")
+        if self.phase >= 2:
             if self.cooldowns["edit"] <= 0:
                 options.append("edit")
             if self.cooldowns["geometry"] <= 0 and calm:
@@ -637,8 +667,10 @@ class Chaos(Enemy):
         elif choice == "shards":
             self.state, self.timer = "wind_shards", 0.7
         elif choice == "charge":
-            self.aim = (player.pos - self.pos).normalize() if (player.pos - self.pos).length_squared() else self.aim
+            self.aim = self.charge_aim(player, self.aim)
             self.state, self.timer = "wind_charge", 0.9
+        elif choice == "leap":
+            self.start_leap(player)
         else:
             self.state, self.timer = "wind_spiral", 0.9
 
@@ -656,7 +688,7 @@ class Chaos(Enemy):
 
     @property
     def warning(self):
-        return self.state in ("sign", "wind_shards", "wind_charge", "wind_spiral")
+        return self.state in ("sign", "wind_shards", "wind_charge", "wind_spiral", "dive_up")
 
     # положения глаз на коллаже (относительно центра) по фазам
     EYES = ((-8, -6), (8, -6), (0, 4), (-12, 10), (12, 10), (-16, 0), (16, 0))
@@ -670,7 +702,10 @@ class Chaos(Enemy):
         if self.phase == 3 and random.random() < 0.3:  # визуальный сбой
             cx += random.randint(-3, 3)
             cy += random.randint(-2, 2)
+        self.draw_leap_marker(surf, off, blink)
+        cy -= int(self.rise)
         img = sprites.white("chaos") if self.hurt_t > 0 or (self.state == "roar" and blink) else sprites.get("chaos", self.flip)
+        self.draw_dodge_trail(surf, img, cx, cy)
         surf.blit(img, img.get_rect(center=(cx, cy)))
         for ex, ey in self.EYES[:3 + 2 * (self.phase - 1)]:  # с каждой фазой глаз больше, и все смотрят на игрока
             pygame.draw.circle(surf, (255, 255, 255), (cx + ex, cy + ey), 4)

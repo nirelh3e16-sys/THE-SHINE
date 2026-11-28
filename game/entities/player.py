@@ -17,6 +17,7 @@ class Player:
     DODGE_TIME = 0.22
     DODGE_COOLDOWN = 0.9
     ARMOR_BLOCK_CHANCE = 0.5   # Бронежилет: с шансом 50% удар поглощается полностью
+    ARMOR75_BLOCK_CHANCE = 0.75   # 1.2.0: встроенный бронежилет Тома и Дьявола — 75% в пользу поглощения
     SHINE_HP = 1000.0       # финал Бога: в игрока вселяется раненый Шайн
     SHINE_DAMAGE = 100.0
     FLIGHT_MULT = 2.4         # Крылья (серафима, Икара): уклонение превращается в полёт — во столько раз дольше
@@ -102,6 +103,15 @@ class Player:
     def invulnerable(self):
         return self.iframes > 0 or self.dodge_t > 0
 
+    def armor_chance(self):
+        """Шанс полностью поглотить удар: предмет «Бронежилет» — 50%, встроенная броня персонажа — 75% (берётся лучший)."""
+        chance = 0.0
+        if "armor" in self.flags:
+            chance = self.ARMOR_BLOCK_CHANCE
+        if "armor75" in self.char.get("traits", []):
+            chance = max(chance, self.ARMOR75_BLOCK_CHANCE)
+        return chance
+
     def heal(self, amount):
         if "halo_curse" in self.flags:
             amount = max(1, amount // 2)
@@ -115,7 +125,7 @@ class Player:
         art = self.art
         if art is not None and art.invis_t > 0:   # Шлем Аида: невидимого не ранить
             return False
-        if "armor" in self.flags and self.rng.random() < self.ARMOR_BLOCK_CHANCE:
+        if self.armor_chance() > 0 and self.rng.random() < self.armor_chance():
             # Бронежилет поглотил удар целиком: урона нет, но короткая неуязвимость есть (чтобы контактный урон не перебрасывал кубик каждый кадр)
             self.iframes = self.IFRAMES
             self.absorbed_hit = True

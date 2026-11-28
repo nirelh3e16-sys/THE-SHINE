@@ -12,16 +12,18 @@ import pygame
 
 from .enemy import Enemy
 from .hazard import Hazard
+from .mobility import Evasive, CHARGE_LOCK
 from ..settings import ROOM_X, ROOM_Y, ROOM_W, ROOM_H
 
 GOD_DAMAGE = 250
 GOD = {"name": "Бог", "hp": 10000, "speed": 0, "radius": 26, "contact": GOD_DAMAGE,
        "behavior": "chase", "sprite": "god", "coin": 0}
 GOD_CD = {"rings": (4, 7), "spiral": (6, 9), "gaze": (5, 8), "pillars": (5, 8),
-          "gap_ring": (6, 9), "cross": (8, 12), "nova": (11, 15)}
-PHASE_ATTACKS = {1: ("rings", "spiral", "gaze", "pillars"),
-                 2: ("rings", "spiral", "gaze", "pillars", "gap_ring", "cross"),
-                 3: ("rings", "spiral", "gaze", "pillars", "gap_ring", "cross", "nova")}
+          "gap_ring": (6, 9), "cross": (8, 12), "nova": (11, 15),
+          "charge": (6, 10), "leap": (9, 13)}   # 1.2.0: рывки и прыжки на игрока, как у Шайна
+PHASE_ATTACKS = {1: ("rings", "spiral", "gaze", "pillars", "charge", "leap"),
+                 2: ("rings", "spiral", "gaze", "pillars", "gap_ring", "cross", "charge", "leap"),
+                 3: ("rings", "spiral", "gaze", "pillars", "gap_ring", "cross", "nova", "charge", "leap")}
 IRIS = {1: (255, 214, 90), 2: (150, 200, 255), 3: (255, 255, 255)}
 GOLD_SHOT = (255, 226, 130)
 WHITE_SHOT = (240, 248, 255)
@@ -32,7 +34,7 @@ def _vec(angle):
     return pygame.Vector2(math.cos(angle), math.sin(angle))
 
 
-class God(Enemy):
+class God(Evasive, Enemy):
     SPAWN_TIME = 3.0
 
     def __init__(self, pos, hp_scale=1.0):
@@ -50,6 +52,7 @@ class God(Enemy):
         self.home = pygame.Vector2(pos)
         self.shots_left = 0
         self.gaze_len = 0
+        self.init_mobility(60.0)   # 1.2.0: Бог больше не висит на месте — двигается, уворачивается, рывки, прыжки
 
     def take_damage(self, dmg, direction=None, knockback=0.0):
         return super().take_damage(dmg, direction, 0.0)   # Бога не отбросить
@@ -67,6 +70,7 @@ class God(Enemy):
             self.spawn_t -= dt
             return
         self._common(dt, room)
+        self.mobility_tick(dt)
         self.knock.update(0, 0)
         for k in self.cd:
             self.cd[k] = max(0.0, self.cd[k] - dt)
@@ -80,15 +84,15 @@ class God(Enemy):
         new_phase = self._phase_for_hp()
         if new_phase > self.phase:
             self.phase = new_phase
+            self.cancel_leap()
+            self.contact = GOD_DAMAGE
             self.state, self.timer = "roar", 1.6
             room.shake_request = (6, 0.7)
             room.notices.append(("БОГ: «Ты не должен существовать.»" if new_phase == 2
                                  else "БОГ: «Растворись. Стань ничем.»", "gold"))
-        # парит у центра верхней части комнаты
-        t = pygame.time.get_ticks() / 1000
-        self.pos = self.home + pygame.Vector2(math.sin(t * 0.7) * 10, math.cos(t * 0.9) * 6)
         to = player.pos - self.pos
-        d = to.normalize() if to.length_squared() > 0 else pygame.Vector2(1, 0)
+        dist = to.length()
+        d = to / dist if dist > 0 else pygame.Vector2(1, 0)
         self.pupil, self.flip = d, False
         self.timer -= dt
         st = self.state
@@ -96,8 +100,29 @@ class God(Enemy):
             if self.timer <= 0:
                 self.state, self.timer = "idle", 0.7
         elif st == "idle":
-            if self.timer <= 0:
+            # парит, держит дистанцию, кружит и уворачивается от выстрелов
+            self.wander(dt, d, dist, near=190, far=290, speed=52 + 8 * self.phase)
+            self.try_dodge(room, 0.4)
+            if self.corner_tick(dt):   # загнали в угол — прыжок на игрока
+                self.start_leap(player)
+            elif self.timer <= 0:
                 self._choose(room, player)
+        elif st in ("dive_up", "dive_air"):
+            if self.leap_step(dt, player):
+                self._land(room, shoot)
+        elif st == "wind_charge":
+            if self.timer > CHARGE_LOCK:
+                self.aim = self.charge_aim(player, d)   # чуть вперёд по ходу игрока, как у турелей
+            if self.timer <= 0:
+                self.state, self.timer = "charge", 0.6
+        elif st == "charge":
+            self.pos += self.aim * 235 * dt
+            if self.timer <= 0 or room.confine(self.pos, self.radius):
+                self.state, self.timer = "recover", 0.9
+                room.shake_request = (4, 0.25)
+        elif st == "recover":
+            if self.timer <= 0:
+                self.state, self.timer = "idle", 0.7
         elif st == "wind_rings":
             if self.timer <= 0:
                 self._rings(shoot)
@@ -145,8 +170,29 @@ class God(Enemy):
                     self.delayed.append([i * 0.5, lambda i=i: self._nova_ring(shoot, i)])
                 self._finish(3.0)
 
+        if not self.airborne:
+            self.cornered = room.confine(self.pos, self.radius)
+
     def _finish(self, rest):
         self.state, self.timer = "idle", rest
+
+    def _land(self, room, shoot):
+        """Приземление точно на метку: удар по площади, со 2-й фазы — кольцо света."""
+        self.touch_down()
+        room.hazards.append(Hazard((self.pos.x - 50, self.pos.y - 50, 100, 100), GOD_DAMAGE, 0.0, 0.25, kind="drop"))
+        room.shake_request = (6, 0.35)
+        if self.phase >= 2:
+            n = 16 + 2 * self.phase
+            for i in range(n):
+                self._enemy_shot(shoot, self.pos, i * math.tau / n, 85, WHITE_SHOT)
+        self.state, self.timer = "recover", 1.0
+
+    def _atk_charge(self, room, player):
+        self.aim = self.charge_aim(player, self.aim)
+        self.state, self.timer = "wind_charge", 0.9
+
+    def _atk_leap(self, room, player):
+        self.start_leap(player)
 
     # --- выбор атаки ---
     def _choose(self, room, player):
@@ -224,7 +270,7 @@ class God(Enemy):
 
     @property
     def warning(self):
-        return self.state.startswith("wind_") and self.spawn_t <= 0
+        return (self.state.startswith("wind_") or self.state == "dive_up") and self.spawn_t <= 0
 
     # --- отрисовка ---
     def _wings(self, sprites, hurt):
@@ -241,7 +287,10 @@ class God(Enemy):
         t = pygame.time.get_ticks()
         blink = int(t / 90) % 2
         cx, cy = int(self.pos.x + off.x), int(self.pos.y + off.y)
+        self.draw_leap_marker(surf, off, blink)
+        cy -= int(self.rise)
         img = self._wings(sprites, self.hurt_t > 0 or (self.state == "roar" and blink))
+        self.draw_dodge_trail(surf, img, cx, cy)
         surf.blit(img, img.get_rect(center=(cx, cy)))
         # единственный глаз: радужка и зрачок следят за игроком; в «нове» глаз закрывается
         closed = self.state == "wind_nova"
@@ -250,6 +299,9 @@ class God(Enemy):
         else:
             from ..sprites import draw_iris
             draw_iris(surf, cx, cy, int(self.pupil.x * 4), int(self.pupil.y * 4), IRIS[self.phase])
+        if self.state == "wind_charge" and blink:   # линия рывка
+            end = self.pos + self.aim * 320
+            pygame.draw.line(surf, (255, 60, 60), (cx, cy), (end.x + off.x, end.y + off.y), 2)
         if self.state == "wind_gaze" and blink:    # линия взгляда: куда прилетит очередь
             end = self.pos + self.aim * 320
             pygame.draw.line(surf, (255, 60, 60), (cx, cy), (end.x + off.x, end.y + off.y), 2)

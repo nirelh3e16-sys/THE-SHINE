@@ -5,7 +5,7 @@ from pathlib import Path
 from ..settings import DATA_DIR
 from .items import BASE_STATS, VALID_OPS
 
-TRAITS = ("ghost", "gravity_immune")
+TRAITS = ("ghost", "gravity_immune", "armor75")   # armor75: бронежилет с поглощением удара 75%
 DEFAULT_ID = "rob"
 
 

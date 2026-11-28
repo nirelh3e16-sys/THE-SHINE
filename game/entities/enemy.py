@@ -6,6 +6,7 @@ import random
 import pygame
 
 from ..settings import DATA_DIR, ROOM_X, ROOM_Y, ROOM_W, ROOM_H
+from . import ai
 
 BEHAVIORS = ("chase", "shoot", "dive", "spin", "burst", "blink")
 
@@ -52,6 +53,10 @@ class Enemy:
         self._moved = False
         self.strafe = random.choice((-1, 1))
         self.angle = random.uniform(0, math.tau)
+        self.talisman = False   # 1.2.0: флаг талисмана стаи преследователей
+        self.flock = None       # стая, к которой моб сейчас приписан (ставит ai.update_flock)
+        self._vel_sample = None   # 1.2.0: «подсчёт» движения игрока перед выстрелом или рывком
+        self._sampled = False
 
     @property
     def harmful(self):
@@ -77,6 +82,23 @@ class Enemy:
         self.mv = self.mv.move_towards(desired, rate * dt)
         self.pos += self.mv * dt
         self._moved = True
+
+    CALC_TIME = 0.3   # за столько секунд до выстрела (рывка) моб узнаёт, куда идёт игрок
+
+    def _calc(self, player):
+        """Один раз за цикл запоминает направление движения игрока (None — игрок стоит)."""
+        if not self._sampled:
+            self._sampled = True
+            self._vel_sample = ai.sample_velocity(player)
+
+    def _aim_at(self, player, proj_speed):
+        """Вектор взгляда на упреждённую точку (если игрок стоял на месте — прямо на игрока)."""
+        point = ai.lead_point(self.pos, player.pos, self._vel_sample, proj_speed)
+        aim = point - self.pos
+        return aim.normalize() if aim.length_squared() > 0 else pygame.Vector2(1, 0)
+
+    def _reset_calc(self):
+        self._sampled, self._vel_sample = False, None
 
     def _common(self, dt, room):
         self.hurt_t = max(0.0, self.hurt_t - dt)
@@ -111,7 +133,10 @@ class Enemy:
         beh = self.data["behavior"]
         self._moved = False
         if beh == "chase":
-            self._move(direction * self.speed, dt)
+            if self.flock is not None:   # коллективный разум: путь от талисмана и окружение игрока
+                self._move(self.flock.direction_for(self, player, room.obstacles) * self.speed, dt)
+            else:
+                self._move(direction * self.speed, dt)
         elif beh == "spin":  # вращающаяся струя: читается заранее, не требует предупреждения
             self.timer -= dt
             if self.timer <= 0:
@@ -124,19 +149,23 @@ class Enemy:
             if self.speed > 0:  # стрелок ходит боком относительно игрока
                 self._move(pygame.Vector2(-direction.y, direction.x) * self.strafe * self.speed, dt)
             self.timer -= dt
+            proj = self.data.get("proj_speed", 90)
+            if self.timer <= self.CALC_TIME:   # подсчёт: куда идёт игрок
+                self._calc(player)
             if self.timer <= 0:
                 self.strafe = -self.strafe
                 n = self.data.get("spread", 3)
-                base = math.atan2(direction.y, direction.x)
+                aim = self._aim_at(player, proj)   # чуть вперёд по ходу игрока; стоит — как раньше
+                base = math.atan2(aim.y, aim.x)
                 for i in range(n):
                     a = base + (i - (n - 1) / 2) * self.data.get("spread_step", 0.35)
-                    shoot(self.pos, pygame.Vector2(math.cos(a), math.sin(a)),
-                          self.data.get("proj_speed", 90), 1)
+                    shoot(self.pos, pygame.Vector2(math.cos(a), math.sin(a)), proj, 1)
                 self.timer = self.data.get("fire", 2.0)
+                self._reset_calc()
         elif beh == "dive":
-            self._dive(dt, room, direction, shoot)
+            self._dive(dt, room, direction, shoot, player)
         elif beh == "burst":
-            self._burst(dt, dist, direction, shoot)
+            self._burst(dt, dist, direction, shoot, player)
         elif beh == "blink":
             self._blink(dt, room, player, direction, shoot)
         if not self._moved:   # стоит/целится/рывок — накопленная скорость сбрасывается
@@ -171,7 +200,7 @@ class Enemy:
                       radius=3, color=(80, 255, 220))
             self.state, self.timer = "idle", random.uniform(1.6, 2.4)
 
-    def _burst(self, dt, dist, direction, shoot):
+    def _burst(self, dt, dist, direction, shoot, player=None):
         """Дрон держит дистанцию, затем после предупреждения даёт очередь из 3 выстрелов."""
         self.timer -= dt
         if self.state == "idle":
@@ -181,18 +210,23 @@ class Enemy:
             if self.timer <= 0:
                 self.state, self.timer = "windup", 0.55
         elif self.state == "windup":
-            self.dir = direction.copy()
+            if self.timer > self.CALC_TIME or player is None:
+                self.dir = direction.copy()
+            else:   # последние доли секунды: подсчёт движения игрока и прицел чуть вперёд
+                self._calc(player)
+                self.dir = self._aim_at(player, self.data.get("proj_speed", 130))
             if self.timer <= 0:
                 self.state, self.timer, self.shots_left = "fire", 0.0, 3
         elif self.state == "fire" and self.timer <= 0:
-            shoot(self.pos, direction, self.data.get("proj_speed", 130), 1, radius=3, color=(255, 90, 90))
+            shoot(self.pos, self.dir, self.data.get("proj_speed", 130), 1, radius=3, color=(255, 90, 90))
             self.shots_left -= 1
             self.timer = 0.14
             if self.shots_left <= 0:
                 self.state, self.timer = "idle", random.uniform(1.4, 2.2)
                 self.strafe = -self.strafe
+                self._reset_calc()
 
-    def _dive(self, dt, room, direction, shoot):
+    def _dive(self, dt, room, direction, shoot, player=None):
         self.timer -= dt
         if self.state == "idle":  # кружит рядом
             perp = pygame.Vector2(-direction.y, direction.x)
@@ -201,10 +235,14 @@ class Enemy:
                 self.state, self.timer = "windup", 0.65
                 self.dir = direction.copy()
         elif self.state == "windup":
-            if self.timer > 0.25:
+            if self.timer > self.CALC_TIME or player is None:
                 self.dir = direction.copy()
+            else:   # рывок по логике турелей: целимся чуть вперёд по ходу игрока (стоит — прямо)
+                self._calc(player)
+                self.dir = self._aim_at(player, self.data.get("dive_speed", 200))
             if self.timer <= 0:
                 self.state, self.timer = "dash", 0.55
+                self._reset_calc()
         elif self.state == "dash":
             self.pos += self.dir * self.data.get("dive_speed", 200) * dt
             if self.timer <= 0 or room.confine(self.pos, self.radius):
